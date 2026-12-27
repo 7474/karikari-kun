@@ -12,22 +12,22 @@ import (
 
 type fakeMonitor struct {
 	mu          sync.Mutex
-	samples     []float64
+	samples     []diskActivity
 	errs        []error
 	idx         int
 	resetCount  int
 	closedCount int
 }
 
-func (m *fakeMonitor) Sample() (float64, error) {
+func (m *fakeMonitor) Sample() (diskActivity, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.idx < len(m.errs) && m.errs[m.idx] != nil {
 		err := m.errs[m.idx]
 		m.idx++
-		return 0, err
+		return diskActivity{}, err
 	}
-	var v float64
+	var v diskActivity
 	if m.idx < len(m.samples) {
 		v = m.samples[m.idx]
 	} else if len(m.samples) > 0 {
@@ -116,7 +116,8 @@ func TestRunStreamsAudioAndStopsCleanly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	mon := &fakeMonitor{samples: []float64{50, 50, 50, 50}}
+	act := randomActivity(50)
+	mon := &fakeMonitor{samples: []diskActivity{act, act, act, act}}
 	player := &fakePlayer{
 		onWrite: func(writes int) {
 			if writes >= 2 {
@@ -139,7 +140,7 @@ func TestRunStreamsAudioAndStopsCleanly(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Monitoring disk activity.") {
 		t.Fatalf("missing startup banner: %q", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "Disk Transfers/sec: 50.0") {
+	if !strings.Contains(stdout.String(), "IOPS: 50.0") {
 		t.Fatalf("missing verbose output: %q", stdout.String())
 	}
 	if player.writes < 2 {
@@ -156,7 +157,7 @@ func TestRunRecoversFromTransientMonitorError(t *testing.T) {
 
 	mon := &fakeMonitor{
 		errs:    []error{errors.New("temporary PDH glitch")},
-		samples: []float64{0, 0},
+		samples: []diskActivity{{}, {}},
 	}
 	player := &fakePlayer{}
 

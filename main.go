@@ -14,7 +14,7 @@ import (
 var version = "dev"
 
 type diskMonitor interface {
-	Sample() (float64, error)
+	Sample() (diskActivity, error)
 	Reset() error
 	Close() error
 }
@@ -45,7 +45,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	var cfg config
 	fs.Float64Var(&cfg.volume, "volume", 0.5, "sound volume from 0 to 1")
 	fs.Float64Var(&cfg.threshold, "threshold", 1.0, "minimum Disk Transfers/sec to trigger sound")
-	fs.BoolVar(&cfg.verbose, "verbose", false, "print sampled Disk Transfers/sec")
+	fs.BoolVar(&cfg.verbose, "verbose", false, "print sampled disk I/O metrics")
 	fs.BoolVar(&cfg.showVersion, "version", false, "print version and exit")
 	cfg.interval = defaultPollInterval
 
@@ -100,7 +100,7 @@ func run(ctx context.Context, cfg config, monitor diskMonitor, player audioPlaye
 				continue
 			}
 
-			transfers, err := monitor.Sample()
+			activity, err := monitor.Sample()
 			if err != nil {
 				if !monitorWarned {
 					fmt.Fprintf(stderr, "warning: %v (retrying...)\n", err)
@@ -114,10 +114,18 @@ func run(ctx context.Context, cfg config, monitor diskMonitor, player audioPlaye
 			nextMonitorRetry = time.Time{}
 
 			if cfg.verbose {
-				fmt.Fprintf(stdout, "Disk Transfers/sec: %.1f\n", transfers)
+				fmt.Fprintf(
+					stdout,
+					"IOPS: %.1f (R:%.1f W:%.1f) | Avg: %.1f KiB/op | Random: %.0f%%\n",
+					activity.transfersPerSec(),
+					activity.readsPerSec,
+					activity.writesPerSec,
+					activity.avgTransferBytes()/1024.0,
+					activity.randomness()*100.0,
+				)
 			}
 
-			active := generator.fillPCM(pcm, transfers, cfg.threshold, cfg.volume)
+			active := generator.fillPCM(pcm, activity, cfg.threshold, cfg.volume)
 			if !active {
 				silentChunks++
 				if silentChunks == idleCloseChunks {
