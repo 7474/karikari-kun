@@ -1,16 +1,65 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
+	"time"
 )
 
 const (
 	sampleRate    = 44100
 	chunkSamples  = sampleRate / 10 // 100ms per streaming chunk
 	silenceCutoff = 1e-5
-	parkAfterSec  = 12
 )
+
+// soundProfile controls the acoustic character and timing of the synthesized HDD.
+type soundProfile struct {
+	pitch     float64       // Resonator frequency multiplier (0.5 .. 2.0)
+	crispness float64       // Transient sharpness & high-frequency edge (0 .. 1)
+	thump     float64       // Low-frequency chassis brake weight (0 .. 2)
+	rate      float64       // Seek event frequency multiplier (0.2 .. 3.0)
+	parkAfter time.Duration // Idle duration before head park sound (0 disables)
+}
+
+func presetProfile(name string) (soundProfile, error) {
+	switch name {
+	case "desktop":
+		return soundProfile{
+			pitch:     1.0,
+			crispness: 0.65,
+			thump:     0.85,
+			rate:      1.0,
+			parkAfter: 12 * time.Second,
+		}, nil
+	case "vintage":
+		return soundProfile{
+			pitch:     1.18,
+			crispness: 0.92,
+			thump:     0.65,
+			rate:      1.15,
+			parkAfter: 10 * time.Second,
+		}, nil
+	case "heavy":
+		return soundProfile{
+			pitch:     0.80,
+			crispness: 0.55,
+			thump:     1.45,
+			rate:      1.05,
+			parkAfter: 15 * time.Second,
+		}, nil
+	case "laptop":
+		return soundProfile{
+			pitch:     1.38,
+			crispness: 0.78,
+			thump:     0.35,
+			rate:      0.95,
+			parkAfter: 8 * time.Second,
+		}, nil
+	default:
+		return soundProfile{}, fmt.Errorf("unknown preset %q (valid: desktop, vintage, heavy, laptop)", name)
+	}
+}
 
 // diskActivity holds sampled physical disk I/O metrics for a polling window.
 type diskActivity struct {
@@ -74,6 +123,13 @@ type biquadBPF struct {
 }
 
 func newBiquadBPF(freq, q float64) biquadBPF {
+	// Clamp below Nyquist to keep the filter unconditionally stable for all pitch settings.
+	if freq > sampleRate*0.45 {
+		freq = sampleRate * 0.45
+	}
+	if freq < 40 {
+		freq = 40
+	}
 	w0 := 2 * math.Pi * freq / sampleRate
 	alpha := math.Sin(w0) / (2 * q)
 	cosW0 := math.Cos(w0)
@@ -121,9 +177,10 @@ type activeExcitation struct {
 }
 
 type soundGenerator struct {
-	random *rand.Rand
+	random  *rand.Rand
+	profile soundProfile
 
-	// Modal resonator bank modeling one physical 3.5" HDD enclosure & head assembly.
+	// Modal resonator bank modeling one physical HDD enclosure & head assembly.
 	modes [5]biquadBPF
 
 	// Low-frequency chassis thump oscillator (pitch-dropping mechanical brake impulse).
@@ -134,27 +191,41 @@ type soundGenerator struct {
 	// Virtual actuator state.
 	headPos       float64
 	idleSamples   int
+	parkSamples   int
 	parked        bool
 	samplesToNext int
 	burstLeft     int
-	lastRandom    float64
 
 	// Scheduled sub-chunk micro-impulses (e.g., accelerate -> brake pairs).
 	events []impulseEvent
 	active []activeExcitation
 }
 
-func newSoundGenerator(seed uint64) *soundGenerator {
+func newSoundGenerator(seed uint64, profile soundProfile) *soundGenerator {
+	if profile.pitch <= 0 {
+		profile, _ = presetProfile("desktop")
+	}
+	// Higher crispness tightens resonator Q slightly for drier, shorter transients.
+	qScale := 1.25 - 0.45*profile.crispness
+	p := profile.pitch
+
+	var parkSamples int
+	if profile.parkAfter > 0 {
+		parkSamples = int(profile.parkAfter.Seconds() * sampleRate)
+	}
+
 	return &soundGenerator{
-		random: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		random:  rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		profile: profile,
 		modes: [5]biquadBPF{
-			newBiquadBPF(280, 2.0),  // Tight chassis knock
-			newBiquadBPF(950, 3.2),  // Hard baseplate core ("ko")
-			newBiquadBPF(2200, 4.2), // Crisp actuator body ("kari")
-			newBiquadBPF(4300, 4.5), // Sharp head-stack click ("ka/ri")
-			newBiquadBPF(7800, 3.0), // Dry mechanical transient edge
+			newBiquadBPF(280*p, 2.0*qScale),  // Tight chassis knock
+			newBiquadBPF(950*p, 3.2*qScale),  // Hard baseplate core ("ko")
+			newBiquadBPF(2200*p, 4.2*qScale), // Crisp actuator body ("kari")
+			newBiquadBPF(4300*p, 4.5*qScale), // Sharp head-stack click ("ka/ri")
+			newBiquadBPF(7800*p, 3.0*qScale), // Dry mechanical transient edge
 		},
-		headPos: 0.25,
+		headPos:     0.25,
+		parkSamples: parkSamples,
 	}
 }
 
@@ -179,13 +250,14 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 
 	dist := math.Abs(target - g.headPos)
 	g.headPos = target
+	crisp := g.profile.crispness
 
 	if dist < 0.025 {
 		// Gentle sequential track-to-track micro-step ("kot").
 		g.events = append(g.events, impulseEvent{
 			offset:     0,
 			amp:        0.22 + 0.14*g.random.Float64(),
-			brightness: 0.40 + 0.20*g.random.Float64(),
+			brightness: math.Min(1.0, 0.25+0.35*crisp+0.15*g.random.Float64()),
 			thump:      0.08,
 			duration:   4 + g.random.IntN(4),
 		})
@@ -197,7 +269,7 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 	g.events = append(g.events, impulseEvent{
 		offset:     0,
 		amp:        accelAmp,
-		brightness: 0.72 + 0.25*g.random.Float64(),
+		brightness: math.Min(1.0, 0.45+0.45*crisp+0.15*g.random.Float64()),
 		thump:      0.08 * dist,
 		duration:   3 + g.random.IntN(4),
 	})
@@ -207,10 +279,7 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 	brakeOffset := int(travelMs * sampleRate / 1000.0)
 	brakeAmp := (0.55 + 0.70*math.Pow(dist, 0.6)) * (0.82 + 0.36*g.random.Float64())
 	// Write bursts sound slightly crisper/tighter than long read seeks.
-	bright := 0.58 + 0.28*g.random.Float64() + 0.14*writeRatio
-	if bright > 1.0 {
-		bright = 1.0
-	}
+	bright := math.Min(1.0, 0.30+0.50*crisp+0.20*g.random.Float64()+0.12*writeRatio)
 	g.events = append(g.events, impulseEvent{
 		offset:     brakeOffset,
 		amp:        brakeAmp,
@@ -225,7 +294,7 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 		g.events = append(g.events, impulseEvent{
 			offset:     settleOffset,
 			amp:        brakeAmp * 0.30,
-			brightness: 0.85,
+			brightness: math.Min(1.0, 0.60+0.35*crisp),
 			thump:      0.03,
 			duration:   3,
 		})
@@ -241,8 +310,8 @@ func (g *soundGenerator) schedulePark(unload bool) {
 		bright = 0.65
 	}
 	g.events = append(g.events,
-		impulseEvent{offset: 0, amp: amp * 0.7, brightness: bright, thump: 0.35, duration: 14},
-		impulseEvent{offset: sampleRate * 4 / 1000, amp: amp, brightness: bright * 0.7, thump: 0.45, duration: 20},
+		impulseEvent{offset: 0, amp: amp * 0.7, brightness: bright, thump: 0.35, duration: 6},
+		impulseEvent{offset: sampleRate * 4 / 1000, amp: amp, brightness: bright * 0.7, thump: 0.45, duration: 8},
 	)
 }
 
@@ -259,17 +328,19 @@ func (g *soundGenerator) resetDSP() {
 func (g *soundGenerator) nextGapSamples(transfers, threshold, randomness float64) int {
 	excess := math.Max(0, transfers-threshold)
 	// Effective seek rate scales logarithmically with IOPS and strongly with randomness.
-	// Sequential workloads produce far fewer audible seeks than random workloads.
-	seekScale := 0.22 + 0.78*randomness
+	seekScale := (0.22 + 0.78*randomness) * g.profile.rate
 	seeksPerSec := (2.0 + 18.0*math.Log1p(excess*0.6)) * seekScale
-	if seeksPerSec > 75 {
-		seeksPerSec = 75
+	if seeksPerSec > 90 {
+		seeksPerSec = 90
+	}
+	if seeksPerSec < 0.5 {
+		seeksPerSec = 0.5
 	}
 
 	if g.burstLeft > 0 {
 		g.burstLeft--
 		// Inside a burst: tight 5ms - 18ms chatter ("karikari").
-		meanMs := math.Max(5.5, 220.0/seeksPerSec)
+		meanMs := math.Max(5.0, 220.0/seeksPerSec)
 		ms := meanMs * (0.55 + 0.9*g.random.Float64())
 		if ms > 28 {
 			ms = 28
@@ -284,7 +355,6 @@ func (g *soundGenerator) nextGapSamples(transfers, threshold, randomness float64
 
 	// Pause between bursts so it sounds like real HDD activity rather than a steady metronome.
 	meanSec := 1.0 / seeksPerSec
-	// Exponential-like jitter clamped to reasonable bounds.
 	u := math.Max(1e-4, g.random.Float64())
 	gapSec := meanSec * (-math.Log(u)) * 0.85
 	if gapSec < 0.006 {
@@ -313,6 +383,8 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		writeRatio = activity.writesPerSec / transfers
 	}
 
+	crisp := g.profile.crispness
+	thumpScale := g.profile.thump
 	var produced bool
 
 	for i := range dst {
@@ -322,7 +394,6 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 				g.schedulePark(true)
 			}
 			g.idleSamples = 0
-			g.lastRandom = randomness
 
 			if g.samplesToNext <= 0 {
 				g.scheduleSeek(randomness, writeRatio)
@@ -333,9 +404,9 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		} else {
 			g.burstLeft = 0
 			g.samplesToNext = 0
-			if !g.parked {
+			if g.parkSamples > 0 && !g.parked {
 				g.idleSamples++
-				if g.idleSamples == parkAfterSec*sampleRate {
+				if g.idleSamples == g.parkSamples {
 					g.parked = true
 					g.schedulePark(false)
 				}
@@ -354,13 +425,13 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 					remaining:  ev.duration,
 					age:        0,
 					amp:        ev.amp,
-					decay:      0.62 + 0.14*g.random.Float64(),
+					decay:      0.58 + 0.18*(1-crisp) + 0.10*g.random.Float64(),
 					brightness: ev.brightness,
 					polarity:   pol,
 				})
-				if ev.thump > 0 {
-					g.thumpEnv = math.Min(1.0, g.thumpEnv+ev.thump)
-					g.thumpFreq = 260 + 70*g.random.Float64()
+				if ev.thump > 0 && thumpScale > 0 {
+					g.thumpEnv = math.Min(1.2, g.thumpEnv+ev.thump*thumpScale)
+					g.thumpFreq = (240 + 60*g.random.Float64()) * math.Sqrt(g.profile.pitch)
 				}
 			} else {
 				ev.offset--
@@ -380,18 +451,17 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 			var raw float64
 			switch ex.age {
 			case 0:
-				// Crisp initial mechanical impulse spike.
-				raw = ex.polarity * ex.amp * 1.65
-				directTick += raw * (0.14 + 0.18*ex.brightness)
+				raw = ex.polarity * ex.amp * (1.25 + 0.70*crisp)
+				directTick += raw * (0.04 + 0.30*crisp) * (0.5 + 0.5*ex.brightness)
 			case 1:
-				raw = -ex.polarity * ex.amp * 1.10
-				directTick += raw * (0.10 + 0.14*ex.brightness)
+				raw = -ex.polarity * ex.amp * (0.85 + 0.45*crisp)
+				directTick += raw * (0.03 + 0.22*crisp) * (0.5 + 0.5*ex.brightness)
 			default:
 				raw = (2*g.random.Float64() - 1) * ex.amp
 			}
-			darkIn += raw * (0.95 - 0.55*ex.brightness)
+			darkIn += raw * (0.95 - 0.50*ex.brightness)
 			midIn += raw * (0.75 + 0.40*ex.brightness)
-			highIn += raw * (0.35 + 1.15*ex.brightness)
+			highIn += raw * (0.30 + 1.15*ex.brightness)
 
 			ex.amp *= ex.decay
 			ex.age++
@@ -420,13 +490,13 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		}
 
 		// Drive the 5 modal resonators of the HDD enclosure & actuator assembly.
-		m0 := g.modes[0].process(darkIn) * 0.65 // 280 Hz tight chassis knock
-		m1 := g.modes[1].process(darkIn) * 0.95 // 950 Hz baseplate core
-		m2 := g.modes[2].process(midIn) * 1.45  // 2200 Hz crisp actuator body
-		m3 := g.modes[3].process(highIn) * 1.55 // 4300 Hz sharp click
-		m4 := g.modes[4].process(highIn) * 1.10 // 7800 Hz dry mechanical edge
+		m0 := g.modes[0].process(darkIn) * (0.45 + 0.35*thumpScale)
+		m1 := g.modes[1].process(darkIn) * 0.95
+		m2 := g.modes[2].process(midIn) * (1.20 + 0.40*crisp)
+		m3 := g.modes[3].process(highIn) * (1.05 + 0.80*crisp)
+		m4 := g.modes[4].process(highIn) * (0.55 + 0.90*crisp)
 
-		// Tight pitch-dropping low-end mechanical brake thump (260 Hz -> ~110 Hz).
+		// Tight pitch-dropping low-end mechanical brake thump.
 		var thump float64
 		if g.thumpEnv >= silenceCutoff {
 			g.thumpPhase += 2 * math.Pi * g.thumpFreq / sampleRate
@@ -435,7 +505,8 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 			}
 			thump = math.Sin(g.thumpPhase) * g.thumpEnv * 0.16
 			g.thumpEnv *= 0.978
-			g.thumpFreq = 110 + (g.thumpFreq-110)*0.975
+			targetFreq := 105 * math.Sqrt(g.profile.pitch)
+			g.thumpFreq = targetFreq + (g.thumpFreq-targetFreq)*0.975
 		}
 
 		mixed := math.Tanh((m0 + m1 + m2 + m3 + m4 + thump + directTick) * 1.35)

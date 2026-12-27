@@ -5,6 +5,11 @@ import (
 	"testing"
 )
 
+func defaultProfile() soundProfile {
+	p, _ := presetProfile("desktop")
+	return p
+}
+
 func randomActivity(iops float64) diskActivity {
 	// 4 KiB/op random reads + writes.
 	return diskActivity{
@@ -33,7 +38,7 @@ func TestRandomnessEstimation(t *testing.T) {
 }
 
 func TestFillPCMSilenceAndDecay(t *testing.T) {
-	g := newSoundGenerator(42)
+	g := newSoundGenerator(42, defaultProfile())
 	buf := make([]int16, chunkSamples)
 
 	if active := g.fillPCM(buf, diskActivity{}, 1.0, 1.0); active {
@@ -58,8 +63,8 @@ func TestFillPCMSilenceAndDecay(t *testing.T) {
 }
 
 func TestFillPCMVolumeScalingAndBounds(t *testing.T) {
-	fullGen := newSoundGenerator(42)
-	halfGen := newSoundGenerator(42)
+	fullGen := newSoundGenerator(42, defaultProfile())
+	halfGen := newSoundGenerator(42, defaultProfile())
 	full := make([]int16, chunkSamples)
 	half := make([]int16, chunkSamples)
 
@@ -90,7 +95,7 @@ func TestFillPCMVolumeScalingAndBounds(t *testing.T) {
 }
 
 func TestFillPCMDecaysNaturallyToSilence(t *testing.T) {
-	g := newSoundGenerator(42)
+	g := newSoundGenerator(42, defaultProfile())
 	buf := make([]int16, chunkSamples)
 
 	var triggered bool
@@ -117,7 +122,7 @@ func TestFillPCMDecaysNaturallyToSilence(t *testing.T) {
 
 func TestRandomAccessSoundsLouderThanSequential(t *testing.T) {
 	energy := func(act diskActivity) float64 {
-		g := newSoundGenerator(42)
+		g := newSoundGenerator(42, defaultProfile())
 		buf := make([]int16, chunkSamples)
 		var total float64
 		for i := 0; i < 40; i++ {
@@ -137,7 +142,7 @@ func TestRandomAccessSoundsLouderThanSequential(t *testing.T) {
 
 func TestMoreActivityProducesMoreSound(t *testing.T) {
 	energy := func(act diskActivity) float64 {
-		g := newSoundGenerator(42)
+		g := newSoundGenerator(42, defaultProfile())
 		buf := make([]int16, chunkSamples)
 		var total float64
 		for i := 0; i < 40; i++ {

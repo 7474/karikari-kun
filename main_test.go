@@ -86,12 +86,16 @@ func (p *fakePlayer) Close() error {
 func TestParseFlags(t *testing.T) {
 	var stderr bytes.Buffer
 
-	cfg, err := parseFlags([]string{"-volume", "0.3", "-threshold", "2.5", "-verbose"}, &stderr)
+	cfg, err := parseFlags([]string{"-volume", "0.3", "-threshold", "2.5", "-preset", "heavy", "-crispness", "0.9", "-park", "0", "-verbose"}, &stderr)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.volume != 0.3 || cfg.threshold != 2.5 || !cfg.verbose || cfg.showVersion {
+	if cfg.volume != 0.3 || cfg.threshold != 2.5 || cfg.preset != "heavy" || !cfg.verbose || cfg.showVersion {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	// Preset values should apply unless explicitly overridden by flags.
+	if cfg.profile.pitch != 0.80 || cfg.profile.thump != 1.45 || cfg.profile.crispness != 0.9 || cfg.profile.parkAfter != 0 {
+		t.Fatalf("unexpected profile overrides: %+v", cfg.profile)
 	}
 
 	cfg, err = parseFlags([]string{"-version"}, &stderr)
@@ -103,6 +107,12 @@ func TestParseFlags(t *testing.T) {
 		{"-volume", "-0.1"},
 		{"-volume", "1.1"},
 		{"-threshold", "-1"},
+		{"-preset", "unknown"},
+		{"-pitch", "0.1"},
+		{"-crispness", "1.5"},
+		{"-thump", "-0.1"},
+		{"-rate", "5.0"},
+		{"-park", "-1s"},
 		{"extra-arg"},
 	}
 	for _, args := range badCases {
