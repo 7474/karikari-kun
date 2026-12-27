@@ -113,9 +113,11 @@ type impulseEvent struct {
 
 type activeExcitation struct {
 	remaining  int
+	age        int
 	amp        float64
 	decay      float64
 	brightness float64
+	polarity   float64
 }
 
 type soundGenerator struct {
@@ -146,11 +148,11 @@ func newSoundGenerator(seed uint64) *soundGenerator {
 	return &soundGenerator{
 		random: rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
 		modes: [5]biquadBPF{
-			newBiquadBPF(215, 3.2),   // Chassis / mounting bay thump
-			newBiquadBPF(720, 6.5),   // Aluminum baseplate knock
-			newBiquadBPF(1620, 9.0),  // Actuator arm metallic body
-			newBiquadBPF(3250, 11.0), // Head stack crisp click
-			newBiquadBPF(6100, 7.5),  // Sharp mechanical transient edge
+			newBiquadBPF(280, 2.0),  // Tight chassis knock
+			newBiquadBPF(950, 3.2),  // Hard baseplate core ("ko")
+			newBiquadBPF(2200, 4.2), // Crisp actuator body ("kari")
+			newBiquadBPF(4300, 4.5), // Sharp head-stack click ("ka/ri")
+			newBiquadBPF(7800, 3.0), // Dry mechanical transient edge
 		},
 		headPos: 0.25,
 	}
@@ -182,30 +184,30 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 		// Gentle sequential track-to-track micro-step ("kot").
 		g.events = append(g.events, impulseEvent{
 			offset:     0,
-			amp:        0.18 + 0.14*g.random.Float64(),
-			brightness: 0.25 + 0.2*g.random.Float64(),
-			thump:      0.10,
-			duration:   10 + g.random.IntN(8),
+			amp:        0.22 + 0.14*g.random.Float64(),
+			brightness: 0.40 + 0.20*g.random.Float64(),
+			thump:      0.08,
+			duration:   4 + g.random.IntN(4),
 		})
 		return
 	}
 
-	// 1. Acceleration pulse: short, crisp, lighter than the braking impact.
-	accelAmp := (0.28 + 0.35*math.Sqrt(dist)) * (0.85 + 0.3*g.random.Float64())
+	// 1. Acceleration pulse: ultra-short, dry click.
+	accelAmp := (0.35 + 0.35*math.Sqrt(dist)) * (0.85 + 0.3*g.random.Float64())
 	g.events = append(g.events, impulseEvent{
 		offset:     0,
 		amp:        accelAmp,
-		brightness: 0.65 + 0.30*g.random.Float64(),
-		thump:      0.12 * dist,
-		duration:   8 + g.random.IntN(10),
+		brightness: 0.72 + 0.25*g.random.Float64(),
+		thump:      0.08 * dist,
+		duration:   3 + g.random.IntN(4),
 	})
 
-	// 2. Deceleration / bang-bang braking impact after travel time (1.5ms - 7.5ms).
-	travelMs := 1.4 + 6.0*math.Pow(dist, 0.7) + 0.8*g.random.Float64()
+	// 2. Deceleration / bang-bang braking impact after travel time (1.0ms - 4.8ms).
+	travelMs := 1.0 + 3.6*math.Pow(dist, 0.7) + 0.5*g.random.Float64()
 	brakeOffset := int(travelMs * sampleRate / 1000.0)
-	brakeAmp := (0.45 + 0.75*math.Pow(dist, 0.6)) * (0.82 + 0.36*g.random.Float64())
+	brakeAmp := (0.55 + 0.70*math.Pow(dist, 0.6)) * (0.82 + 0.36*g.random.Float64())
 	// Write bursts sound slightly crisper/tighter than long read seeks.
-	bright := 0.42 + 0.32*g.random.Float64() + 0.15*writeRatio
+	bright := 0.58 + 0.28*g.random.Float64() + 0.14*writeRatio
 	if bright > 1.0 {
 		bright = 1.0
 	}
@@ -213,19 +215,19 @@ func (g *soundGenerator) scheduleSeek(randomness, writeRatio float64) {
 		offset:     brakeOffset,
 		amp:        brakeAmp,
 		brightness: bright,
-		thump:      0.28 + 0.55*dist,
-		duration:   14 + g.random.IntN(18),
+		thump:      0.20 + 0.42*dist,
+		duration:   5 + g.random.IntN(6),
 	})
 
 	// 3. Occasional subtle settling click right after a long seek.
-	if dist > 0.35 && g.random.Float64() < 0.55 {
-		settleOffset := brakeOffset + int((1.0+1.5*g.random.Float64())*sampleRate/1000.0)
+	if dist > 0.35 && g.random.Float64() < 0.50 {
+		settleOffset := brakeOffset + int((0.8+1.1*g.random.Float64())*sampleRate/1000.0)
 		g.events = append(g.events, impulseEvent{
 			offset:     settleOffset,
-			amp:        brakeAmp * 0.28,
-			brightness: 0.75,
-			thump:      0.05,
-			duration:   8,
+			amp:        brakeAmp * 0.30,
+			brightness: 0.85,
+			thump:      0.03,
+			duration:   3,
 		})
 	}
 }
@@ -344,15 +346,21 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		nEvents := 0
 		for _, ev := range g.events {
 			if ev.offset <= 0 {
+				pol := 1.0
+				if g.random.IntN(2) == 0 {
+					pol = -1.0
+				}
 				g.active = append(g.active, activeExcitation{
 					remaining:  ev.duration,
+					age:        0,
 					amp:        ev.amp,
-					decay:      0.86 + 0.08*g.random.Float64(),
+					decay:      0.62 + 0.14*g.random.Float64(),
 					brightness: ev.brightness,
+					polarity:   pol,
 				})
 				if ev.thump > 0 {
-					g.thumpEnv = math.Min(1.2, g.thumpEnv+ev.thump)
-					g.thumpFreq = 240 + 60*g.random.Float64()
+					g.thumpEnv = math.Min(1.0, g.thumpEnv+ev.thump)
+					g.thumpFreq = 260 + 70*g.random.Float64()
 				}
 			} else {
 				ev.offset--
@@ -362,20 +370,31 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		}
 		g.events = g.events[:nEvents]
 
-		// Sum active impulse excitations (short broadband + crisp click spikes).
-		var darkIn, midIn, highIn float64
+		// Sum active impulse excitations: sharp bipolar transient spike + ultra-short burst.
+		var darkIn, midIn, highIn, directTick float64
 		nActive := 0
 		for _, ex := range g.active {
 			if ex.remaining <= 0 {
 				continue
 			}
-			// Broadband micro-burst weighted toward sharp impulse at onset.
-			raw := (2*g.random.Float64() - 1) * ex.amp
-			darkIn += raw * (1.15 - 0.55*ex.brightness)
-			midIn += raw * (0.75 + 0.35*ex.brightness)
-			highIn += raw * (0.25 + 1.05*ex.brightness)
+			var raw float64
+			switch ex.age {
+			case 0:
+				// Crisp initial mechanical impulse spike.
+				raw = ex.polarity * ex.amp * 1.65
+				directTick += raw * (0.14 + 0.18*ex.brightness)
+			case 1:
+				raw = -ex.polarity * ex.amp * 1.10
+				directTick += raw * (0.10 + 0.14*ex.brightness)
+			default:
+				raw = (2*g.random.Float64() - 1) * ex.amp
+			}
+			darkIn += raw * (0.95 - 0.55*ex.brightness)
+			midIn += raw * (0.75 + 0.40*ex.brightness)
+			highIn += raw * (0.35 + 1.15*ex.brightness)
 
 			ex.amp *= ex.decay
+			ex.age++
 			ex.remaining--
 			if ex.remaining > 0 && ex.amp > 1e-4 {
 				g.active[nActive] = ex
@@ -385,7 +404,7 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		g.active = g.active[:nActive]
 
 		// Fast silence bypass when all resonators and thump have decayed.
-		if darkIn == 0 && midIn == 0 && highIn == 0 && g.thumpEnv < silenceCutoff {
+		if darkIn == 0 && midIn == 0 && highIn == 0 && directTick == 0 && g.thumpEnv < silenceCutoff {
 			var resEnergy float64
 			for m := range g.modes {
 				resEnergy += g.modes[m].energy()
@@ -401,25 +420,25 @@ func (g *soundGenerator) fillPCM(dst []int16, activity diskActivity, threshold, 
 		}
 
 		// Drive the 5 modal resonators of the HDD enclosure & actuator assembly.
-		m0 := g.modes[0].process(darkIn) * 1.10 // 215 Hz chassis thud
-		m1 := g.modes[1].process(darkIn) * 1.25 // 720 Hz baseplate knock
-		m2 := g.modes[2].process(midIn) * 1.35  // 1620 Hz actuator clack
-		m3 := g.modes[3].process(highIn) * 1.20 // 3250 Hz crisp click
-		m4 := g.modes[4].process(highIn) * 0.70 // 6100 Hz mechanical edge
+		m0 := g.modes[0].process(darkIn) * 0.65 // 280 Hz tight chassis knock
+		m1 := g.modes[1].process(darkIn) * 0.95 // 950 Hz baseplate core
+		m2 := g.modes[2].process(midIn) * 1.45  // 2200 Hz crisp actuator body
+		m3 := g.modes[3].process(highIn) * 1.55 // 4300 Hz sharp click
+		m4 := g.modes[4].process(highIn) * 1.10 // 7800 Hz dry mechanical edge
 
-		// Pitch-dropping low-end mechanical brake thump (240 Hz -> ~95 Hz).
+		// Tight pitch-dropping low-end mechanical brake thump (260 Hz -> ~110 Hz).
 		var thump float64
 		if g.thumpEnv >= silenceCutoff {
 			g.thumpPhase += 2 * math.Pi * g.thumpFreq / sampleRate
 			if g.thumpPhase >= 2*math.Pi {
 				g.thumpPhase -= 2 * math.Pi
 			}
-			thump = math.Sin(g.thumpPhase) * g.thumpEnv * 0.28
-			g.thumpEnv *= 0.992
-			g.thumpFreq = 95 + (g.thumpFreq-95)*0.985
+			thump = math.Sin(g.thumpPhase) * g.thumpEnv * 0.16
+			g.thumpEnv *= 0.978
+			g.thumpFreq = 110 + (g.thumpFreq-110)*0.975
 		}
 
-		mixed := math.Tanh((m0 + m1 + m2 + m3 + m4 + thump) * 1.35)
+		mixed := math.Tanh((m0 + m1 + m2 + m3 + m4 + thump + directTick) * 1.35)
 		sample := int16(math.Round(mixed * volume * 26000))
 		dst[i] = sample
 		if sample != 0 {
