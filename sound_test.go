@@ -1,64 +1,159 @@
 package main
 
 import (
-	"encoding/binary"
 	"math"
-	"math/rand"
 	"testing"
 )
 
-func generator() *soundGenerator {
-	return &soundGenerator{random: rand.New(rand.NewSource(42))}
+func defaultProfile() soundProfile {
+	p, _ := presetProfile("desktop")
+	return p
 }
 
-func TestWaveSilence(t *testing.T) {
-	g := generator()
-	g.envelope = 1
-	if wave := g.wave(0, 1); wave != nil || g.envelope != 0 {
-		t.Fatal("idle disks should not produce sound")
-	}
-	if wave := g.wave(100, 0); wave != nil {
-		t.Fatal("zero volume should not produce sound")
+func randomActivity(iops float64) diskActivity {
+	// 4 KiB/op random reads + writes.
+	return diskActivity{
+		readsPerSec:      iops * 0.6,
+		writesPerSec:     iops * 0.4,
+		readBytesPerSec:  iops * 0.6 * 4096,
+		writeBytesPerSec: iops * 0.4 * 4096,
 	}
 }
 
-func TestWaveFormatAndVolume(t *testing.T) {
-	full := generator().wave(100, 1)
-	half := generator().wave(100, 0.5)
-	if len(full) != 44+samples*2 || string(full[:4]) != "RIFF" ||
-		string(full[8:12]) != "WAVE" || string(full[36:40]) != "data" ||
-		binary.LittleEndian.Uint32(full[4:8]) != uint32(len(full)-8) ||
-		binary.LittleEndian.Uint32(full[24:28]) != sampleRate ||
-		binary.LittleEndian.Uint32(full[40:44]) != samples*2 {
-		t.Fatal("invalid PCM WAV header")
+func sequentialActivity(iops float64) diskActivity {
+	// 256 KiB/op large sequential reads.
+	return diskActivity{
+		readsPerSec:     iops,
+		readBytesPerSec: iops * 262144,
 	}
-	var nonzero bool
-	for i := 44; i < len(full); i += 2 {
-		a := int16(binary.LittleEndian.Uint16(full[i:]))
-		b := int16(binary.LittleEndian.Uint16(half[i:]))
-		if math.Abs(float64(a)) > 20000 || math.Abs(float64(b)-float64(a)/2) > 1 {
-			t.Fatalf("unexpected volume scaling: full=%d half=%d", a, b)
+}
+
+func TestRandomnessEstimation(t *testing.T) {
+	randIO := randomActivity(100)
+	seqIO := sequentialActivity(100)
+	if randIO.randomness() <= seqIO.randomness()+0.5 {
+		t.Fatalf("expected random I/O to have much higher randomness than sequential: rand=%f seq=%f",
+			randIO.randomness(), seqIO.randomness())
+	}
+}
+
+func TestFillPCMSilenceAndDecay(t *testing.T) {
+	g := newSoundGenerator(42, defaultProfile())
+	buf := make([]int16, chunkSamples)
+
+	if active := g.fillPCM(buf, diskActivity{}, 1.0, 1.0); active {
+		t.Fatal("idle disk with zero resonator energy should be silent")
+	}
+	for _, s := range buf {
+		if s != 0 {
+			t.Fatalf("expected all zero samples, got %d", s)
 		}
-		nonzero = nonzero || a != 0
+	}
+
+	// Below threshold should not trigger new seeks.
+	if active := g.fillPCM(buf, randomActivity(0.5), 1.0, 1.0); active {
+		t.Fatal("activity below threshold should not trigger sound")
+	}
+
+	// Zero volume must immediately silence output.
+	g.thumpEnv = 1
+	if active := g.fillPCM(buf, randomActivity(100), 1.0, 0); active || g.thumpEnv != 0 {
+		t.Fatal("zero volume should produce silence and reset DSP state")
+	}
+}
+
+func TestFillPCMVolumeScalingAndBounds(t *testing.T) {
+	fullGen := newSoundGenerator(42, defaultProfile())
+	halfGen := newSoundGenerator(42, defaultProfile())
+	full := make([]int16, chunkSamples)
+	half := make([]int16, chunkSamples)
+
+	act := randomActivity(120)
+	activeFull := fullGen.fillPCM(full, act, 1.0, 1.0)
+	activeHalf := halfGen.fillPCM(half, act, 1.0, 0.5)
+	if !activeFull || !activeHalf {
+		t.Fatal("active random disk I/O should produce non-silent PCM")
+	}
+
+	var nonzero bool
+	for i := range full {
+		a := float64(full[i])
+		b := float64(half[i])
+		if math.Abs(a) > 26000 {
+			t.Fatalf("sample out of expected peak bound: %d", full[i])
+		}
+		if math.Abs(b-a/2) > 1 {
+			t.Fatalf("unexpected volume scaling at %d: full=%d half=%d", i, full[i], half[i])
+		}
+		if full[i] != 0 {
+			nonzero = true
+		}
 	}
 	if !nonzero {
-		t.Fatal("active disk should produce sound")
+		t.Fatal("expected at least one non-zero sample")
 	}
 }
 
-func TestMoreActivityProducesMoreSound(t *testing.T) {
-	energy := func(rate float64) float64 {
-		g := generator()
+func TestFillPCMDecaysNaturallyToSilence(t *testing.T) {
+	g := newSoundGenerator(42, defaultProfile())
+	buf := make([]int16, chunkSamples)
+
+	var triggered bool
+	for i := 0; i < 5; i++ {
+		if g.fillPCM(buf, randomActivity(80), 1.0, 1.0) {
+			triggered = true
+		}
+	}
+	if !triggered {
+		t.Fatal("expected sound to trigger during activity")
+	}
+
+	var becameSilent bool
+	for i := 0; i < 10; i++ {
+		if !g.fillPCM(buf, diskActivity{}, 1.0, 1.0) {
+			becameSilent = true
+			break
+		}
+	}
+	if !becameSilent {
+		t.Fatal("expected resonator tail to decay cleanly to silence")
+	}
+}
+
+func TestRandomAccessSoundsLouderThanSequential(t *testing.T) {
+	energy := func(act diskActivity) float64 {
+		g := newSoundGenerator(42, defaultProfile())
+		buf := make([]int16, chunkSamples)
 		var total float64
-		for i := 0; i < 20; i++ {
-			wave := g.wave(rate, 1)
-			for j := 44; j < len(wave); j += 2 {
-				total += math.Abs(float64(int16(binary.LittleEndian.Uint16(wave[j:]))))
+		for i := 0; i < 40; i++ {
+			g.fillPCM(buf, act, 1.0, 1.0)
+			for _, s := range buf {
+				total += math.Abs(float64(s))
 			}
 		}
 		return total
 	}
-	if low, high := energy(2), energy(50); high <= low {
+	seq := energy(sequentialActivity(80))
+	rnd := energy(randomActivity(80))
+	if rnd <= seq*1.5 {
+		t.Fatalf("expected random access to produce noticeably more seek energy than sequential: random=%f sequential=%f", rnd, seq)
+	}
+}
+
+func TestMoreActivityProducesMoreSound(t *testing.T) {
+	energy := func(act diskActivity) float64 {
+		g := newSoundGenerator(42, defaultProfile())
+		buf := make([]int16, chunkSamples)
+		var total float64
+		for i := 0; i < 40; i++ {
+			g.fillPCM(buf, act, 1.0, 1.0)
+			for _, s := range buf {
+				total += math.Abs(float64(s))
+			}
+		}
+		return total
+	}
+	if low, high := energy(randomActivity(3)), energy(randomActivity(120)); high <= low {
 		t.Fatalf("more I/O should produce more sound: low=%f high=%f", low, high)
 	}
 }

@@ -27,12 +27,13 @@ jobs:
         shell: pwsh
         run: |
           $env:GOOS = 'windows'
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA.Substring(0, 7) }
           New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($arch in @('amd64', 'arm64')) {
             $env:GOARCH = $arch
             $stage = Join-Path $env:RUNNER_TEMP "karikari-kun-$arch"
             New-Item -ItemType Directory -Force $stage | Out-Null
-            go build -trimpath -o "$stage/karikari-kun.exe" .
+            go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$stage/karikari-kun.exe" .
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Copy-Item README.md $stage
             Compress-Archive -Path "$stage/*" -DestinationPath "dist/karikari-kun-windows-$arch.zip"
