@@ -25,4 +25,4 @@ $env:GOARCH = "amd64" # ARM64 の場合は "arm64"
 go build -o karikari-kun.exe .
 ```
 
-`v` で始まるタグを push すると、CI 成功後に両アーキテクチャの ZIP を GitHub Release に公開します。
+`v` で始まるタグを push すると、CI 成功後に両アーキテクチャの ZIP を GitHub Release に公開します。既存の Release がある場合はその内容を維持し、同名の ZIP は置き換えます。
