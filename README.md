@@ -16,7 +16,7 @@ Windows 10/11 の AMD64 または ARM64 向けの ZIP を [Releases](../../relea
 
 ## ビルド・テスト
 
-Go 1.23 以降が必要です。
+Go 1.27 以降が必要です。
 
 ```powershell
 go test ./...
