@@ -1,0 +1,60 @@
+name: CI and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-go@v5.5.0
+        with:
+          go-version: '1.23'
+          cache: false
+      - name: Test
+        run: go test -v ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build and package
+        shell: pwsh
+        run: |
+          $env:GOOS = 'windows'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($arch in @('amd64', 'arm64')) {
+            $env:GOARCH = $arch
+            $stage = Join-Path $env:RUNNER_TEMP "karikari-kun-$arch"
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            go build -trimpath -o "$stage/karikari-kun.exe" .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item README.md $stage
+            Compress-Archive -Path "$stage/*" -DestinationPath "dist/karikari-kun-windows-$arch.zip"
+          }
+      - name: Upload builds
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: windows-builds
+          path: dist/*.zip
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: windows-builds
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/karikari-kun-windows-amd64.zip dist/karikari-kun-windows-arm64.zip --generate-notes
